@@ -85,7 +85,7 @@ OPTIMIZER_ARGS=(
     --optimizer-offload-fraction 1
     --overlap-cpu-optimizer-d2h-h2d
     --use-precision-aware-optimizer
-    --main-grads-dtype fp32
+    --main-grads-dtype bf16
 )
 MISC_ARGS=(
     --seed 42

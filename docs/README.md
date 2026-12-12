@@ -176,3 +176,15 @@ The documentation can be deployed to:
 - Any static hosting service
 
 See [VitePress deployment guide](https://vitepress.dev/guide/deploy) for details.
+
+### Cloudflare Pages previews
+
+Connect [Cloudflare Pages](https://developers.cloudflare.com/pages/configuration/git-integration/github-integration/) to the GitHub repository that receives pushes to the review branch. For a pull request from a fork, connect the fork and share its deployment link. Pages does not build fork pull requests through the upstream repository's Git integration.
+
+Build from the repository root and publish `docs/.vitepress/dist`. Set [`SKIP_DEPENDENCY_INSTALL=1`](https://developers.cloudflare.com/pages/configuration/build-image/#skip-dependency-install) in both the production and preview environments to skip the training dependencies in `requirements.txt`. Use the following build command with the image submodule checked out.
+
+```sh
+pip install fastapi pydantic && npm install && npm run docs:build
+```
+
+Pages sets [`CF_PAGES=1`](https://developers.cloudflare.com/pages/configuration/build-configuration/), so VitePress serves each deployment at `/`. GitHub Pages and local builds default to `/Relax/`. To reproduce a Pages preview locally, set `CF_PAGES=1` for both `npm run docs:build` and `npm run docs:preview`.

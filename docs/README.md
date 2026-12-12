@@ -188,3 +188,5 @@ pip install fastapi pydantic && npm install && npm run docs:build
 ```
 
 Pages sets [`CF_PAGES=1`](https://developers.cloudflare.com/pages/configuration/build-configuration/), so VitePress serves each deployment at `/`. GitHub Pages and local builds default to `/Relax/`. To reproduce a Pages preview locally, set `CF_PAGES=1` for both `npm run docs:build` and `npm run docs:preview`.
+
+For a pull request within the connected repository, share the [branch alias](https://developers.cloudflare.com/pages/configuration/preview-deployments/#preview-aliases) from the Cloudflare comment to follow new pushes. Use the deployment URL to review one exact build. If images look out of date, check the `docs/public/images` commit in the branch. Pages checks out that revision even when the image repository has newer commits.

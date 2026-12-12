@@ -4,6 +4,9 @@ import { withMermaid } from 'vitepress-plugin-mermaid'
 import blogDescription from './blog-excerpt'
 import sourceLinks from './plugins/source-links'
 
+// Cloudflare Pages serves each deployment at its own domain root.
+const base = process.env.CF_PAGES === '1' ? '/' : '/Relax/'
+
 // https://vitepress.dev/reference/site-config
 export default withMermaid({
   mermaid: { securityLevel: 'strict' },
@@ -208,8 +211,7 @@ export default withMermaid({
   title: 'Relax',
   description: 'Towards Async, Omni-Modal RL at Scale, Just Relax.',
 
-  // Base path for deployment under a sub-directory
-  base: '/Relax/',
+  base,
 
   // Ignore dead links for source code references and placeholder pages
   ignoreDeadLinks: true,
@@ -549,8 +551,8 @@ export default withMermaid({
   },
 
   head: [
-    ['link', { rel: 'icon', type: 'image/png', href: '/Relax/favicon.png' }],
-    ['link', { rel: 'apple-touch-icon', href: '/Relax/favicon.png' }],
+    ['link', { rel: 'icon', type: 'image/png', href: `${base}favicon.png` }],
+    ['link', { rel: 'apple-touch-icon', href: `${base}favicon.png` }],
     ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
     ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
     [

@@ -1,20 +1,20 @@
-# DeepSeek V4.1 Flash SFT on 910C
+# DeepSeek V4.1 Flash on 910C
 
-The [SFT script](../../scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh) and [training configuration](deepseek_v41_flash.yaml) run the 40-layer 1214 model on a single supernode with 16 hosts. Each host exposes eight physical 910C cards as 16 logical NPUs, for 128 cards and 256 ranks in total.
+The [SFT](#run-sft) and [OpenR1MM GRPO](#run-multimodal-grpo) recipes run the 40-layer 1214 model on a single supernode with 16 hosts. Each host exposes eight physical 910C cards as 16 logical NPUs, for 128 cards and 256 ranks in total.
 
-The recipe uses the BF16 multimodal checkpoint with all 384 routed experts and the complete vision tower. It disables MTP and freezes the vision tower, aligner, image markers, router, indexer and host Engram embedding table.
+Both recipes use the BF16 multimodal checkpoint with all 384 routed experts and the complete vision tower. They disable MTP and freeze the vision tower, aligner, image markers, router, indexer and host Engram embedding table.
 
 ## Environment
 
-Use the PyTorch 2.13 environment from [Dockerfile.npu_turbo](../../docker/Dockerfile.npu_turbo) on every host. The script puts the image's `$HOME/FSDPTurbo` checkout (revision `9d92ebbf` with the image's compatibility changes) first on `PYTHONPATH`. Keep Megatron-LM, Megatron-Bridge's `src` directory and MindSpeed on `PYTHONPATH` for the Relax argument parser.
+Use the PyTorch 2.13 environment from [Dockerfile.npu_turbo](../../docker/Dockerfile.npu_turbo) on every host. Both scripts put the image's `$HOME/FSDPTurbo` checkout (revision `9d92ebbf` with the image's compatibility changes) first on `PYTHONPATH`. Keep Megatron-LM, Megatron-Bridge's `src` directory and MindSpeed on `PYTHONPATH` for the Relax argument parser.
 
-The top-level `ops` mapping selects the attention, indexer, vision, activation and mHC implementations. The default recipe uses eager mHC. The optimized configuration below uses the Triton Sinkhorn kernel and the AscendC post operation supplied by the 910C image.
+The top-level `ops` mapping selects the attention, indexer, vision, activation and mHC implementations. SFT defaults to eager mHC. GRPO and the optimized SFT configuration use the Triton Sinkhorn kernel and the AscendC post operation supplied by the 910C image.
 
 FSDPTurbo handles KV AllGather and chunked loss. Labels shift before sharding, so the preceding shard predicts each supervised token at a shard boundary. Host Engram tables are sharded over the vocabulary parallel group.
 
 ## Run SFT
 
-Use a dedicated, idle Ray cluster with 16 logical NPUs per host. Run the following commands once on the Ray head from the Relax root. All workers need the same paths to Relax, the checkpoint and the data. Keep the composite `config.json`, tokenizer, native encoding files, vision weights, Engram tables and indexed safetensors together. The script reads `messages` and `images` from JSONL or Parquet and uses the native 1214 supervision mask.
+The [SFT script](../../scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh) reads the [SFT configuration](deepseek_v41_flash.yaml). Use a dedicated, idle Ray cluster with 16 logical NPUs per host. Run the following commands once on the Ray head from the Relax root. All workers need the same paths to Relax, the checkpoint and the data. Keep the composite `config.json`, tokenizer, native encoding files, vision weights, Engram tables and indexed safetensors together. The script reads `messages` and `images` from JSONL or Parquet and uses the native 1214 supervision mask.
 
 ```bash
 export HF_CHECKPOINT="$(realpath "${MODEL_DIR:?Set MODEL_DIR to the 1214 checkpoint directory}")"
@@ -53,7 +53,7 @@ For the earlier `86c476bd` image, use the [matching code and reproduction instru
 
 For the optimized run, compare steps 2–8 against the same steps on the reference hardware. Check input and supervised token counts per step before comparing loss and gradient norm. Divide the total input tokens by the sum of `actor_train_time` for those updates, then divide by 128 for tokens per physical card per second.
 
-## Save and resume
+## Save and resume SFT
 
 Set `SAVE_DIR` to a shared directory and choose a fresh `EXP_NAME` for each independent run. The recipe saves model shards, AdamW state, the learning rate scheduler and the SFT data cursor under `$SAVE_DIR/$EXP_NAME`. SFT writes its data cursor before the first model checkpoint. To protect an existing run, the script accepts a non-empty output directory only when `LOAD_PATH` points to that same experiment root.
 
@@ -72,6 +72,36 @@ LOAD_PATH="$ckpt_root/$EXP_NAME" NUM_STEPS=4 bash "$script"
 
 Use distributed checkpoints (DCP) for `--save` and `--load`. Keep `model.engram_storage_backend: host_offload` and the Engram embedding freeze rule. Legacy HF checkpoints and HF export are unsupported.
 
-## Evaluation
+## SFT evaluation
 
 The FSDPTurbo revision in the image supports KV-AllGather only during training. For periodic SFT evaluation with `--eval-interval`, use a plan with `kv_allgather_parallel_size: 1` and adjust the batch size for the new data parallel degree.
+
+## Run multimodal GRPO
+
+The [GRPO script](../../examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh) pairs the [GRPO configuration](deepseek_v41_flash_grpo.yaml) with the [OpenR1MM reward](../../examples/models/deepseek-v41/rewards/openr1mm.py). Use the image built from this revision. It includes the [SGLang patch](../../docker/npu_patch/fsdp_turbo/sglang.patch), the [FSDP Turbo patch](../../docker/npu_patch/fsdp_turbo/fsdpturbo.patch) and the [router build](../../docker/patch/sglang-router/README.md) that preserves expert IDs during generation.
+
+Run once from the Relax root on an idle Ray head. Every host needs the same absolute paths. Point `MODEL_DIR` at the composite BF16 checkpoint and `OPENR1MM_SPLIT` at the `stratified-eval128-v1` directory containing `train.parquet` and `eval.parquet`. Both files use `prompt`, `image` and `label` columns. Keep the 128 evaluation examples separate from training.
+
+```bash
+export HF_CHECKPOINT="$(realpath "${MODEL_DIR:?Set MODEL_DIR to the 1214 checkpoint directory}")"
+export DATA_DIR="$(realpath "${OPENR1MM_SPLIT:?Set OPENR1MM_SPLIT to the split directory}")"
+export GLOO_SOCKET_IFNAME="${TRAIN_INTERFACE:?Set TRAIN_INTERFACE to the shared inter-host interface}"
+export RAY_JOB_ADDRESS="http://${MASTER_ADDR:?Set MASTER_ADDR to the Ray head address}:8265"
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+unset FSDP_TURBO_ROOT TURBO_CONFIG LOAD_PATH SAVE_DIR RAY_NO_WAIT NUM_STEPS
+script=examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh
+DRY_RUN=1 bash "$script"
+```
+
+Run `NUM_STEPS=2 bash "$script"` to exercise a complete update and the next rollout. Run `bash "$script"` on an idle cluster for a fresh 200-update job. Each update samples eight replies for each of 64 prompts (GBS 512). Each sequence allows 2,048 prompt tokens and 6,144 response tokens. The holdout runs every ten updates with one reply per prompt at temperature zero.
+
+| Phase       | Configuration                                                                                                                                                                                            |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Training    | TP 1, KV CP 2, EP 32, FSDP 64, expert FSDP 8, vocabulary parallelism 128. The 128 data groups process four samples each with microbatch size one. FSDP offloads shards to the host and uses fused AdamW. |
+| Rollout     | Eight colocated SGLang engines with 32 ranks each, EP 32 and attention DP 4. Decode graphs cover batch sizes 8 and 16. Prefill runs eagerly.                                                             |
+| Weight sync | One dense copy per host for each engine. Each EP rank sends complete local BF16 expert projections through shared memory. Keep the engine CPU backup enabled so frozen weights survive offload.          |
+
+Check that each optimizer step completes and the next rollout uses the updated weights. Compare training reward and holdout accuracy separately. `train_rollout_logprob_abs_diff` averages the absolute difference between the actor and rollout log probabilities over valid response tokens. It compares the two paths on the same generated replies.
+
+Checkpoint writes are disabled by default. To save, set `SAVE_DIR` to a shared path and choose a fresh `EXP_NAME`. The script writes to `$SAVE_DIR/$EXP_NAME` with a default interval of 200 updates and retains one actor checkpoint. Allow space for a complete new checkpoint before the previous one is removed.

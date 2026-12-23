@@ -115,6 +115,9 @@
 # SGLANG_ENABLE_SMG_GROUP_DP_ROUTING=1 pins numeric X-SMG-Routing-Key
 # values to local attention DP ranks for single-prompt generation on
 # static engines. Explicit routed_dp_rank values take precedence.
+# DeepSeek V4.1 on 910C uses graph-safe decode, image-aware AscendOps
+# routing and EP-local BF16 expert reloads from host buckets. Synchronize
+# outstanding NPU work before the memory saver unmaps KV or weights.
 # Apply from the repository root with git apply -p1.
 diff --git a/python/sglang/srt/distributed/parallel_state.py b/python/sglang/srt/distributed/parallel_state.py
 index a824c25..9b52fbb 100644
@@ -2051,3 +2054,446 @@ index 8460964..f287db3 100644
  
      def end_weight_update(self: WeightUpdater, *, run_post_load: bool) -> Optional[str]:
          """Finish the session; return why the update is incomplete, or None."""
+diff --git a/python/sglang/srt/hardware_backend/npu/allocator_npu.py b/python/sglang/srt/hardware_backend/npu/allocator_npu.py
+index a0bfdee..94d89ab 100644
+--- a/python/sglang/srt/hardware_backend/npu/allocator_npu.py
++++ b/python/sglang/srt/hardware_backend/npu/allocator_npu.py
+@@ -118,13 +118,12 @@ class NPUPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
+         if num_new_pages > len(self.free_pages):
+             return None
+
+-        need_new_pages = (seq_lens % self.page_size == 1).int()
+-        end_new_pages = torch.cumsum(need_new_pages, 0)
+-        start_new_pages = end_new_pages - need_new_pages
+         if num_new_pages == 0:
+             out_indices = last_loc + 1
+         else:
+-            start_new_pages = start_new_pages.clamp(max=num_new_pages - 1)
++            need_new_pages = (seq_lens % self.page_size == 1).int()
++            end_new_pages = torch.cumsum(need_new_pages, 0, dtype=torch.int32).long()
++            start_new_pages = (end_new_pages - need_new_pages).clamp(max=num_new_pages - 1)
+             out_indices = (last_loc + 1) * (1 - need_new_pages) + self.free_pages[
+                 start_new_pages
+             ] * self.page_size * need_new_pages
+diff --git a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
+index f94fce7..22fd07e 100644
+--- a/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
++++ b/python/sglang/srt/hardware_backend/npu/attention/ascend_dsv4_backend.py
+@@ -2351,8 +2351,7 @@ class LowRatioCompressAscendBackendMixin:
+         if ratio == 1:
+             # Ratio 1 has no fused compressor: row i is token i, so mask in
+             # place instead of compacting to keep the row order.
+-            pos_row = pos_values.clone()
+-            pos_row.masked_fill_(~keep, 0)
++            pos_row = torch.where(keep, pos_values, torch.zeros_like(pos_values))
+             slot_row = slot_values.to(torch.int32)
+             slot_row.masked_fill_(~keep, self._DSV41_SLOT_SKIP)
+         else:
+@@ -3585,7 +3584,10 @@ class DeepseekV4AscendAttnBackend(
+                 dst.fill_(fill)
+             return
+
+-        ranks = torch.cumsum(keep.to(torch.int64), dim=0) - 1
++        # Each entry is a boolean and this vector spans at most one
++        # scheduling batch. Accumulate counts on AI Core, then widen the
++        # result to retain int64 scatter indices on 910C.
++        ranks = torch.cumsum(keep.to(torch.int32), dim=0, dtype=torch.int32).long() - 1
+         in_bounds = keep & (ranks < dst.numel())
+         safe_ranks = ranks.clamp(min=0, max=dst.numel() - 1)
+         compact_values = torch.where(
+@@ -3599,7 +3601,7 @@ class DeepseekV4AscendAttnBackend(
+             # on device.
+             kept = in_bounds.to(torch.int64).sum()
+             tail = torch.arange(dst.numel(), device=dst.device) >= kept
+-            dst.masked_fill_(tail, fill)
++            dst.copy_(torch.where(tail, torch.full_like(dst, fill), dst))
+
+     def _build_dsv4_graph_replay_ctx(self, forward_batch: ForwardBatch):
+         graph_mode = forward_batch.forward_mode
+diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
+index 15bf0c7..103705e 100644
+--- a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_rope.py
+@@ -161,11 +161,16 @@ class Dsv4NpuRoPE:
+         # bf16 muls in bf16 while the kernel uses fp32; drift compounds and flips argmax.
+         rope_dim = cos4.shape[-1]
+         from sgl_kernel_npu.operators.rope import inplace_partial_rotary_mul
++        from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
++
++        # The CANN 9.2 implementation requires arch35.
++        impl = "auto" if is_npu_arch35() else "torch_native"
+
+         inplace_partial_rotary_mul(
+             q_rope.unsqueeze(1),
+             cos4,
+             sin4,
++            impl=impl,
+             rotary_mode="interleave",
+             partial_slice=[qk_nope_dim, qk_nope_dim + rope_dim],
+         )
+@@ -178,6 +183,7 @@ class Dsv4NpuRoPE:
+                 kv_view,
+                 cos4,
+                 sin4,
++                impl=impl,
+                 rotary_mode="interleave",
+                 partial_slice=[qk_nope_dim, qk_nope_dim + rope_dim],
+             )
+diff --git a/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_weight_update.py b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_weight_update.py
+new file mode 100644
+index 0000000..f6d75bb
+--- /dev/null
++++ b/python/sglang/srt/hardware_backend/npu/dsv4/dsv4_weight_update.py
+@@ -0,0 +1,91 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Load one complete local DeepSeek V4.1 expert projection for NPU replay."""
++
++from collections.abc import Callable
++
++import torch
++
++
++def pack_expert_projection(
++    weights: list[tuple[str, torch.Tensor]],
++    layer: int,
++    target: torch.Tensor,
++    parts: tuple[str, ...],
++    local_expert_id: Callable[[int], int],
++) -> torch.Tensor:
++    """Validate every row and reconstruct the engine's local storage order."""
++    rows = [None] * (target.size(0) * len(parts))
++    expected = (target.size(1) // len(parts), target.size(2))
++    for name, tensor in weights:
++        fields = name.split(".")
++        if (
++            len(fields) != 7
++            or fields[:4] != ["layers", str(layer), "mlp", "experts"]
++            or not fields[4].isdigit()
++            or fields[5] not in parts
++            or fields[6] != "weight"
++            or tensor.dtype != target.dtype
++            or tuple(tensor.shape) != expected
++        ):
++            raise ValueError(f"Unexpected V4.1 projection row: {name}, {tensor.shape}")
++        local = local_expert_id(int(fields[4]))
++        slot = local * len(parts) + parts.index(fields[5])
++        if not 0 <= slot < len(rows) or rows[slot] is not None:
++            raise ValueError(f"Duplicate or nonlocal V4.1 projection row: {name}")
++        rows[slot] = tensor
++    if any(row is None for row in rows):
++        raise ValueError(f"Incomplete V4.1 projection at layer {layer}")
++
++    # FlattenedTensorBucket typically supplies consecutive views into one
++    # shared allocation. Other layouts (including up-first) require a copy.
++    first = rows[0]
++    if first.device.type == "cpu" and first.is_shared():
++        offset = first.storage_offset()
++        count = first.numel()
++        base = first.untyped_storage().data_ptr()
++        if all(
++            row.is_contiguous()
++            and row.device == first.device
++            and row.untyped_storage().data_ptr() == base
++            and row.storage_offset() == offset + i * count
++            for i, row in enumerate(rows)
++        ):
++            flat = first.as_strided((count * len(rows),), (1,), storage_offset=offset)
++            return flat.view(target.shape)
++    return torch.stack(rows).view(target.shape)
++
++
++@torch.no_grad()
++def load_expert_projection(model, weights: list[tuple[str, torch.Tensor]]) -> None:
++    """Repack in place to preserve both the memory saver and graph addresses."""
++    import torch_npu
++
++    from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
++
++    fields = weights[0][0].split(".")
++    if len(fields) != 7 or fields[0] != "layers" or not fields[1].isdigit():
++        raise ValueError(f"Invalid expert update: {weights[0][0]}")
++    layer = int(fields[1])
++    experts = model.model.layers[layer].mlp.experts
++    down = fields[-2] == "down_proj"
++    target = experts.w2_weight if down else experts.w13_weight
++    if (
++        model.num_fused_shared_experts
++        or experts.moe_tp_size != 1
++        or target.dtype != torch.bfloat16
++        or torch_npu.get_npu_format(target) != NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
++    ):
++        raise ValueError("V4.1 expert updates require EP-only BF16 NZ weights")
++
++    parts = ("down_proj",) if down else ("gate_proj", "up_proj")
++    if not down and getattr(experts.quant_method, "load_up_proj_weight_first", False):
++        parts = parts[::-1]
++    dense = pack_expert_projection(
++        weights, layer, target, parts, experts._map_global_expert_id_to_local_expert_id
++    )
++    # Partial NZ writes may corrupt the other projection. Validate and
++    # convert the entire local tensor before writing through the original.
++    packed = torch_npu.npu_format_cast(
++        dense.to(target.device), NPUACLFormat.ACL_FORMAT_FRACTAL_NZ
++    )
++    target.copy_(packed)
+diff --git a/python/sglang/srt/layers/engram.py b/python/sglang/srt/layers/engram.py
+index aa59ce4..c749b26 100644
+--- a/python/sglang/srt/layers/engram.py
++++ b/python/sglang/srt/layers/engram.py
+@@ -570,9 +570,14 @@ class EngramHasher(nn.Module):
+         with multimodal pad ids read as the image token."""
+         if self.image_token_id is not None:
+             # Scheduler-provided history still carries the multimodal pad ids.
+-            tokens = tokens.masked_fill(
+-                tokens >= MM_PAD_SHIFT_VALUE, self.image_token_id
+-            )
++            # INT64 MaskedFill dispatches to AI CPU during graph capture on A3.
++            is_image = tokens >= MM_PAD_SHIFT_VALUE
++            if tokens.device.type == "npu":
++                tokens = torch.where(
++                    is_image, torch.full_like(tokens, self.image_token_id), tokens
++                )
++            else:
++                tokens = tokens.masked_fill(is_image, self.image_token_id)
+             # Once a lookback hits an image, every older predecessor is PAD.
+             blocked = (
+                 (blocked | (tokens == self.image_token_id))
+@@ -1396,6 +1401,22 @@ class EngramEmbedding(nn.Module):
+             )
+         self.weight.weight_loader = self._load_rows
+         self.scale.weight_loader = self._load_rows
++        if (
++            is_npu()
++            and not _needs_fp8_byte_view()
++            and self.host_table is None
++            and self.weight.dtype == torch.float8_e4m3fn
++            and self.scale.dtype == torch.float8_e8m0fnu
++        ):
++            # A3 can copy the original table but cannot index or cast FP8.
++            # Decode the selected bytes with the exact host conversion.
++            codes = torch.arange(256, device="cpu", dtype=torch.uint8)
++            for label, table in (("weight", self.weight), ("scale", self.scale)):
++                self.register_buffer(
++                    f"_{label}_lut",
++                    codes.view(table.dtype).float().to(table.device),
++                    persistent=False,
++                )
+
+     def _init_host_table(
+         self, num_embeddings: int, dim: int, layer_id: int, replication: str
+@@ -1573,13 +1594,16 @@ class EngramEmbedding(nn.Module):
+         if self.host_table is None and not _cuda_kernels(indices):
+             local = indices - self.row_start
+             owned = (local >= 0) & (local < self.rows)
+-            local = local.masked_fill(~owned, 0)
++            local = torch.where(owned, local, torch.zeros_like(local))
+             weight, scale = self.weight, self.scale
+             if weight.dtype == torch.int8:
+                 # Only the requested rows are dequantized, using graph-safe
+                 # INT8/UINT8 gathers and FP32 arithmetic (no FP8 casts on A3).
+                 weight = weight[local]
+                 scale = _e8m0_to_float(scale[local])
++            elif hasattr(self, "_weight_lut"):
++                weight = self._weight_lut[weight.view(torch.uint8)[local].int()]
++                scale = self._scale_lut[scale.view(torch.uint8)[local].int()]
+             elif _needs_fp8_byte_view():
+                 # A5 has neither an fp8 index nor an e8m0 cast, so both tables are
+                 # read as bytes and the scale's float bits are built directly.
+diff --git a/python/sglang/srt/managers/scheduler_components/weight_updater.py b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+index 24af387..3a71dc1 100644
+--- a/python/sglang/srt/managers/scheduler_components/weight_updater.py
++++ b/python/sglang/srt/managers/scheduler_components/weight_updater.py
+@@ -615,6 +615,9 @@ class SchedulerWeightUpdaterManager:
+             # unmap-paused is unsafe on NPU (kept from the earlier NPU hunk).
+             if not self.flush_cache(empty_cache=False):
+                 return "Cache flush failed"
++            # TMS unmaps storage immediately. Drain cache resets first.
++            if self.tp_worker.model_runner.device == "npu":
++                torch.get_device_module("npu").synchronize()
+             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_KV_CACHE)
+             # Cannot be refused: its idle gate is the check at the top.
+             applied.add(GPU_MEMORY_TYPE_KV_CACHE)
+@@ -625,6 +628,9 @@ class SchedulerWeightUpdaterManager:
+                 self.tp_worker.model_runner.model
+             )
+             control_request_barrier()
++            # TMS unmaps storage immediately. Drain static-state clones first.
++            if self.tp_worker.model_runner.device == "npu":
++                torch.get_device_module("npu").synchronize()
+             self.memory_saver_adapter.pause(GPU_MEMORY_TYPE_WEIGHTS)
+             applied.add(GPU_MEMORY_TYPE_WEIGHTS)
+
+diff --git a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+index 75cb780..9ba28b9 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
++++ b/python/sglang/srt/model_executor/model_runner_components/load_model_utils.py
+@@ -477,9 +477,14 @@ def dist_barrier_after_load(
+     else:
+         # Handle the case where some ranks do not finish loading.
+         try:
++            timeout_s = UNBALANCED_MODEL_LOADING_TIMEOUT_S
++            if _is_npu:
++                # Large host-backed tables can leave other TP ranks waiting
++                # during startup. Respect a longer configured NPU timeout.
++                timeout_s = max(timeout_s, get_parallel().dist_timeout or 0)
+             dist.monitored_barrier(
+                 group=get_parallel().tp_group.cpu_group,
+-                timeout=datetime.timedelta(seconds=UNBALANCED_MODEL_LOADING_TIMEOUT_S),
++                timeout=datetime.timedelta(seconds=timeout_s),
+                 wait_all_ranks=True,
+             )
+         except RuntimeError:
+diff --git a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
+index e3fa8f4..708d013 100644
+--- a/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
++++ b/python/sglang/srt/model_executor/model_runner_components/weight_updater.py
+@@ -462,8 +462,12 @@ class WeightUpdater:
+         )
+         reconstructed_tensors = bucket.reconstruct_tensors()
+
+-        # Load the reconstructed tensors using the standard method
+-        self.get_model().load_weights(reconstructed_tensors)
++        model = self.get_model()
++        if self.device == "npu" and flattened_tensor.device.type == "cpu":
++            load = getattr(model, "load_npu_weight_bucket", model.load_weights)
++        else:
++            load = model.load_weights
++        load(reconstructed_tensors)
+
+         return True, "Success"
+
+diff --git a/python/sglang/srt/models/deepseek_v2.py b/python/sglang/srt/models/deepseek_v2.py
+index c74961f..763f55e 100644
+--- a/python/sglang/srt/models/deepseek_v2.py
++++ b/python/sglang/srt/models/deepseek_v2.py
+@@ -1634,11 +1634,20 @@ class DeepseekV2MoE(nn.Module):
+                 if getattr(self, "is_hash", False)
+                 else {}
+             )
+-            topk_output = self.topk(
+-                hidden_states,
+-                router_logits,
+-                **topk_kwargs,
+-            )
++            if (
++                _is_npu
++                and get_moe_a2a_backend().is_ascend_ops()
++                and self.gate.e_score_correction_bias_vl is not None
++                and not self.is_hash
++            ):
++                # Route EP rows using the normalized image IDs before dispatch.
++                topk_output = vision_topk(self, router_logits, input_ids_global)
++            else:
++                topk_output = self.topk(
++                    hidden_states,
++                    router_logits,
++                    **topk_kwargs,
++                )
+         else:
+             topk_output = self.topk.empty_topk_output(
+                 hidden_states.device,
+diff --git a/python/sglang/srt/models/deepseek_v4.py b/python/sglang/srt/models/deepseek_v4.py
+index 1f665d6..58ad780 100644
+--- a/python/sglang/srt/models/deepseek_v4.py
++++ b/python/sglang/srt/models/deepseek_v4.py
+@@ -4845,7 +4845,11 @@ def _is_quark_checkpoint(config: DeepSeekV4Config) -> bool:
+
+ def _v41_vision_a2a_supported() -> bool:
+     backend = get_moe_a2a_backend()
+-    return backend.is_none() or (_is_cuda and backend.is_megamoe())
++    return (
++        backend.is_none()
++        or (_is_cuda and backend.is_megamoe())
++        or (_is_npu and backend.is_ascend_ops())
++    )
+
+
+ class DeepseekV4ForCausalLM(
+@@ -4907,7 +4911,7 @@ class DeepseekV4ForCausalLM(
+             ):
+                 raise ValueError(
+                     "V4.1 vision supports TP/EP/DP and prefill CP without PP; "
+-                    "MoE A2A requires CUDA MegaMoE"
++                    "MoE A2A requires CUDA MegaMoE or NPU AscendOps"
+                 )
+
+             args = SimpleNamespace(**vars(config), dim=config.hidden_size)
+@@ -5616,7 +5620,22 @@ class DeepseekV4ForCausalLM(
+             time.perf_counter() - tic - compile_secs,
+         )
+
+-    def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
++    def load_npu_weight_bucket(self, weights: Iterable[Tuple[str, torch.Tensor]]):
++        """Accept partial online updates without weakening checkpoint validation."""
++        if getattr(self.config, "model_type", None) != "deepseek_v41":
++            return self.load_weights(weights)
++        weights = list(weights)
++        if weights and ".mlp.experts." in weights[0][0]:
++            from sglang.srt.hardware_backend.npu.dsv4.dsv4_weight_update import (
++                load_expert_projection,
++            )
++
++            return load_expert_projection(self, weights)
++        return self.load_weights(weights, partial=True)
++
++    def load_weights(
++        self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False, *, partial=False
++    ):
+         params_dict = dict(self.named_parameters())
+         loaded_params: Set[str] = set()
+
+@@ -5832,6 +5851,8 @@ class DeepseekV4ForCausalLM(
+                             break
+                         else:
+                             if skip_unmaterialized_expert_param:
++                                if partial:
++                                    raise KeyError(f"Unmapped V4.1 expert update: {name}")
+                                 continue
+                             if name.endswith(".bias") and name not in params_dict:
+                                 continue
+@@ -5944,6 +5965,8 @@ class DeepseekV4ForCausalLM(
+                                             )
+                                             break
+                                 if name not in params_dict:
++                                    if partial:
++                                        raise KeyError(f"Unmapped V4.1 update: {name}")
+                                     if not name.startswith("mtp"):
+                                         logger.warning(
+                                             f"{name} not found in params_dict."
+@@ -5997,7 +6020,7 @@ class DeepseekV4ForCausalLM(
+                 for skipped_checking_pattern in skipped_checking_patterns
+             )
+         }
+-        if unloaded_params:
++        if unloaded_params and not partial:
+             logger.warning(
+                 f"Some weights are not initialized from checkpoints: {unloaded_params}"
+             )
+diff --git a/python/sglang/srt/models/deepseek_v4_mhc.py b/python/sglang/srt/models/deepseek_v4_mhc.py
+index 65d945a..a647a29 100644
+--- a/python/sglang/srt/models/deepseek_v4_mhc.py
++++ b/python/sglang/srt/models/deepseek_v4_mhc.py
+@@ -578,6 +578,8 @@ def _npu_combine_premix(
+         cfg.sinkhorn_iters,
+         cfg.eps,
+         cfg.rms_eps,
++        # The CANN 9.2 pre-mix kernel requires ARCH35, unavailable on 910C.
++        impl="auto" if is_npu_arch35() else "torch_native",
+         pre_mix=apply_pre,
+         return_pre=True,
+     )
+diff --git a/python/sglang/srt/models/deepseek_v4_platform_stage.py b/python/sglang/srt/models/deepseek_v4_platform_stage.py
+index 1499372..50c054e 100644
+--- a/python/sglang/srt/models/deepseek_v4_platform_stage.py
++++ b/python/sglang/srt/models/deepseek_v4_platform_stage.py
+@@ -115,7 +115,9 @@ class NonCudaDecoderMixin:
+             return
+         self._next_layer = None
+         if isinstance(next_layer, NonCudaDecoderMixin) and next_layer.engram is None:
+-            self._next_layer = next_layer
++            # This is a non-owning execution edge. Registering the next layer
++            # as a child would rename its parameters for every later update.
++            object.__setattr__(self, "_next_layer", next_layer)
+
+     def refresh_mhc_norm_weight_cache(self):
+         super().refresh_mhc_norm_weight_cache()

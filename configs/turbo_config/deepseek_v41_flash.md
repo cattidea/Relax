@@ -6,11 +6,11 @@ The recipe uses the BF16 multimodal checkpoint with all 384 routed experts and t
 
 ## Environment
 
-Use the PyTorch 2.13 environment from [Dockerfile.npu_turbo](../../docker/Dockerfile.npu_turbo) on every host. The script puts the image's `$HOME/FSDPTurbo` checkout (revision `86c476bd` with the image's compatibility changes) first on `PYTHONPATH`. Keep Megatron-LM, Megatron-Bridge's `src` directory and MindSpeed on `PYTHONPATH` for the Relax argument parser.
+Use the PyTorch 2.13 environment from [Dockerfile.npu_turbo](../../docker/Dockerfile.npu_turbo) on every host. The script puts the image's `$HOME/FSDPTurbo` checkout (revision `9d92ebbf` with the image's compatibility changes) first on `PYTHONPATH`. Keep Megatron-LM, Megatron-Bridge's `src` directory and MindSpeed on `PYTHONPATH` for the Relax argument parser.
 
-This revision takes the attention, indexer, vision and activation switches under `model`. The `ops` mapping selects the two mHC implementations. The original image checks for both premix and post kernels. Keep both operations on `eager` for the baseline. The optimized configuration below selects Triton for Sinkhorn and AscendC for the post operation. It uses the Triton kernels shipped with the 910C image.
+The top-level `ops` mapping selects the attention, indexer, vision, activation and mHC implementations. The default recipe uses eager mHC. The optimized configuration below uses the Triton Sinkhorn kernel and the AscendC post operation supplied by the 910C image.
 
-FSDPTurbo handles KV AllGather and chunked loss. Labels shift before sharding, so the preceding shard predicts each supervised token at a shard boundary. Host Engram tables are sharded over the expert parallel group.
+FSDPTurbo handles KV AllGather and chunked loss. Labels shift before sharding, so the preceding shard predicts each supervised token at a shard boundary. Host Engram tables are sharded over the vocabulary parallel group.
 
 ## Run SFT
 
@@ -23,7 +23,7 @@ export GLOO_SOCKET_IFNAME="${TRAIN_INTERFACE:?Set TRAIN_INTERFACE to the shared 
 export RAY_JOB_ADDRESS="http://${MASTER_ADDR:?Set MASTER_ADDR to the Ray head address}:8265"
 ```
 
-Keep the frozen Engram tables and their scales. The script defaults to 50 steps from the initial weights without checkpoint I/O. For a comparison on the original image, run the preview below, then follow [the two-run procedure](#reproduce-on-an-earlier-910c-image). The script sets up the Ray job environment and skips cluster cleanup. `DRY_RUN=1` prints the training command without contacting Ray.
+Keep the frozen Engram tables and their scales. The script defaults to 50 steps from the initial weights without checkpoint I/O. The script sets up the Ray job environment and skips cluster cleanup. `DRY_RUN=1` prints the training command without contacting Ray.
 
 ```bash
 unset FSDP_TURBO_ROOT SAVE_DIR LOAD_PATH TURBO_CONFIG RAY_NO_WAIT USE_CLEARML NUM_STEPS MICRO_BATCH_SIZE RUNTIME_ENV_JSON
@@ -37,33 +37,19 @@ The training plan uses TP 1, KV CP 4, FSDP 64, EP 32, expert FSDP 8 and vocabula
 
 On a rebuilt image, run `bash "$script"` to train with the default YAML. For a quick check, run `NUM_STEPS=3 bash "$script"`. The run follows the step count across epoch boundaries. Extra training arguments after the script name apply to both the preview and the Ray job. For a throughput comparison, keep the same input file and seed, discard the warm-up step and divide the sum of `perf/actor_train_tokens` by the sum of `perf/actor_train_time` over steps 2–50. Use the sum of `perf/train_time` and `perf/train_wait_time` for throughput including waits. Divide by 128 for per-card rates.
 
-## Reproduce on an earlier 910C image
+## Compare mHC implementations
 
-The earlier image bundles FSDPTurbo `86c476bd` with PyTorch 2.13 compatibility changes. Keep those changes for both runs. Use the same Relax revision, initial weights and input order.
-
-1. **Original image.** From the same shell, run `NUM_STEPS=2 bash "$script"`. The original image completed two updates and timed out in the AI CPU `Index` operator on step 3. Compare step 2 on both runs. Repeat this baseline after changing the Relax training code.
-2. **Optimized run.** Once the first job finishes, set `SHARED_DIR` to an existing shared directory outside the repository. From the same Relax root, run the block below on the Ray head. It applies the V4.1 changes to a private copy of the image package and sets the two mHC backends in a separate YAML file.
+Run the default recipe with `NUM_STEPS=8 bash "$script"` first. For the second run, use the same input order, initial weights and image. Create a copy of the YAML on shared storage and change only the two mHC backends.
 
 ```bash
-set -eo pipefail
-script=scripts/training/sft/run-deepseek-v4.1-flash-sft-fsdp-turbo-256xnpu.sh
-FSDP_TURBO_ROOT="$(mktemp -d "${SHARED_DIR:?Set SHARED_DIR outside any Git checkout}/v41-turbo.XXXXXXXX")"
-export FSDP_TURBO_ROOT
-export PYTHONPATH="$FSDP_TURBO_ROOT:$PWD:${PYTHONPATH:-}"
-cp -a "$HOME/FSDPTurbo/fsdp_turbo" "$FSDP_TURBO_ROOT/"
-patch_file="$PWD/docker/npu_patch/fsdp_turbo/fsdpturbo.patch"
-files=(--include='fsdp_turbo/models/deepseek/deepseek_v41/*' --include='fsdp_turbo/ops/cpu/rope.py' --include='fsdp_turbo/ops/cpu/sparse_attention.py' --include='fsdp_turbo/ops/mhc/mhc_ascendc.py' --include='fsdp_turbo/ops/mhc/mhc_eager.py' --include='fsdp_turbo/ops/triton/utils.py')
-git -C "$FSDP_TURBO_ROOT" apply --check "${files[@]}" "$patch_file"
-git -C "$FSDP_TURBO_ROOT" apply "${files[@]}" "$patch_file"
-export TURBO_CONFIG="$FSDP_TURBO_ROOT/deepseek_v41_flash.yaml"
+work="$(mktemp -d "${SHARED_DIR:?Set SHARED_DIR to a shared directory}/v41.XXXXXXXX")"
+export TURBO_CONFIG="$work/optimized.yaml"
 sed -e 's/^  mhc_pre_sinkhorn_premix: eager$/  mhc_pre_sinkhorn_premix: triton/' \
     -e 's/^  mhc_post: eager$/  mhc_post: ascendc/' configs/turbo_config/deepseek_v41_flash.yaml > "$TURBO_CONFIG"
-grep -qx '  mhc_pre_sinkhorn_premix: triton' "$TURBO_CONFIG"
-grep -qx '  mhc_post: ascendc' "$TURBO_CONFIG"
 NUM_STEPS=8 bash "$script"
 ```
 
-A build from this revision of `Dockerfile.npu_turbo` already contains the FSDPTurbo changes. To use the same optimized settings on a rebuilt image, set `ops.mhc_pre_sinkhorn_premix: triton` and `ops.mhc_post: ascendc` in a copy of the recipe, export the path as `TURBO_CONFIG` and run `NUM_STEPS=8 bash "$script"`. The default YAML keeps both mHC operations on `eager` for compatibility with the original image.
+For the earlier `86c476bd` image, use the [matching code and reproduction instructions](https://github.com/redai-studio/Relax/blob/4d87f2f43483309822dd611db9139f19c9666e92/configs/turbo_config/deepseek_v41_flash.md#reproduce-on-an-earlier-910c-image). That image takes several operator switches under `model` and shards host Engram over the expert group.
 
 For the optimized run, compare steps 2–8 against the same steps on the reference hardware. Check input and supervised token counts per step before comparing loss and gradient norm. Divide the total input tokens by the sum of `actor_train_time` for those updates, then divide by 128 for tokens per physical card per second.
 

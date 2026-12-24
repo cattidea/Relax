@@ -78,7 +78,7 @@ The FSDPTurbo revision in the image supports KV-AllGather only during training. 
 
 ## Run multimodal GRPO
 
-The [GRPO script](../../examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh) pairs the [GRPO configuration](deepseek_v41_flash_grpo.yaml) with the [OpenR1MM reward](../../examples/models/deepseek-v41/rewards/openr1mm.py). Use the image built from this revision. It includes the [SGLang patch](../../docker/npu_patch/fsdp_turbo/sglang.patch), the [FSDP Turbo patch](../../docker/npu_patch/fsdp_turbo/fsdpturbo.patch) and the [router build](../../docker/patch/sglang-router/README.md) that preserves expert IDs during generation.
+The [GRPO script](../../examples/models/deepseek-v41/scripts/run-deepseek-v4.1-flash-1214-openr1mm-256xnpu.sh) pairs the [GRPO configuration](deepseek_v41_flash_grpo.yaml) with the [OpenR1MM reward](../../examples/models/deepseek-v41/rewards/openr1mm.py). Build the image from this revision with the [SGLang patch](../../docker/npu_patch/fsdp_turbo/sglang.patch), [FSDP Turbo patch](../../docker/npu_patch/fsdp_turbo/fsdpturbo.patch) and [router](../../docker/patch/sglang-router/README.md). The router preserves expert IDs during generation. Online expert updates require BF16 weights in the default NZ format. Leave `SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT` unset on rollout workers.
 
 Run once from the Relax root on an idle Ray head. Every host needs the same absolute paths. Point `MODEL_DIR` at the composite BF16 checkpoint and `OPENR1MM_SPLIT` at the `stratified-eval128-v1` directory containing `train.parquet` and `eval.parquet`. Both files use `prompt`, `image` and `label` columns. Keep the 128 evaluation examples separate from training.
 

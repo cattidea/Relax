@@ -115,8 +115,9 @@
 # SGLANG_ENABLE_SMG_GROUP_DP_ROUTING=1 pins numeric X-SMG-Routing-Key
 # values to local attention DP ranks for single-prompt generation on
 # static engines. Explicit routed_dp_rank values take precedence.
-# DeepSeek V4.1 on 910C uses graph-safe decode, image-aware AscendOps
-# routing and EP-local BF16 expert reloads from host buckets. Synchronize
+# DeepSeek V4.1 on Ascend 910C uses AscendOps for vision routing, byte
+# lookups for FP8 Engram rows and graph-compatible RoPE and mHC kernels.
+# Online updates reload EP-local BF16 experts from host buckets and drain
 # outstanding NPU work before the memory saver unmaps KV or weights.
 # Apply from the repository root with git apply -p1.
 diff --git a/python/sglang/srt/distributed/parallel_state.py b/python/sglang/srt/distributed/parallel_state.py
@@ -2237,7 +2238,7 @@ index 0000000..f6d75bb
 +    )
 +    target.copy_(packed)
 diff --git a/python/sglang/srt/layers/engram.py b/python/sglang/srt/layers/engram.py
-index aa59ce4..c749b26 100644
+index aa59ce4..309a8fe 100644
 --- a/python/sglang/srt/layers/engram.py
 +++ b/python/sglang/srt/layers/engram.py
 @@ -570,9 +570,14 @@ class EngramHasher(nn.Module):
@@ -2281,12 +2282,15 @@ index aa59ce4..c749b26 100644
 
      def _init_host_table(
          self, num_embeddings: int, dim: int, layer_id: int, replication: str
-@@ -1573,13 +1594,16 @@ class EngramEmbedding(nn.Module):
+@@ -1573,13 +1594,19 @@ class EngramEmbedding(nn.Module):
          if self.host_table is None and not _cuda_kernels(indices):
              local = indices - self.row_start
              owned = (local >= 0) & (local < self.rows)
 -            local = local.masked_fill(~owned, 0)
-+            local = torch.where(owned, local, torch.zeros_like(local))
++            if local.device.type == "npu":
++                local = torch.where(owned, local, torch.zeros_like(local))
++            else:
++                local = local.masked_fill(~owned, 0)
              weight, scale = self.weight, self.scale
              if weight.dtype == torch.int8:
                  # Only the requested rows are dequantized, using graph-safe
